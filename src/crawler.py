@@ -63,40 +63,64 @@ if full_url:
         elif 2000 <= white_elo and black_elo >= 2000 and 2200 >= white_elo and black_elo <= 2200:
             return "2000 - 2200"
         else:
-            return None    
+            return None   
+    class FastFilterVisitor(chess.pgn.BaseVisitor):
+
+        def begin_headers(self):
+            self.headers = {}
+            self.keep = False
+            self.saw_game = True
+
+        def visit_header(self, tagname, value):
+            self.headers[tagname] = value
+
+        def end_headers(self):
+                tc = self.headers.get("TimeControl", "")
+                try:
+                    base_time = int(tc.split("+")[0])
+                    if base_time < 300:
+                        return chess.pgn.SKIP
+                except ValueError:
+                    return chess.pgn.SKIP
+                try:
+                    w_Elo = int(self.headers.get("WhiteElo", 0))
+                    b_Elo = int(self.headers.get("BlackElo", 0))
+                except ValueError:
+                    return chess.pgn.SKIP
+                check_bucket = get_bucket(w_Elo, b_Elo)
+                if check_bucket is None or len(buckets[check_bucket] )>= TARGET:
+                    return chess.pgn.SKIP
+                else:
+                    self.keep = True
+                    self.moves = []
+                    self.bucket = check_bucket
+                    self.w_elo = w_Elo
+                    self.b_elo = b_Elo
+        def visit_move(self, board, move):
+            self.moves.append(move.uci())
+
+        def result(self):
+            if not self.keep:
+                return None
+            return {"elo_bracket": self.bucket,
+                    "white_elo": self.w_elo,
+                    "black_elo": self.b_elo,
+                    "result": self.headers.get("Result"),
+                    "moves": self.moves
+                    }
+
     with requests.get(full_url, stream = True, timeout = (15, 120)) as stream_resp:
         dctx = zstd.ZstdDecompressor()
-        stream_reader = dctx.stream_reader(stream_resp.raw)
+        stream_reader = dctx.stream_reader(stream_resp.raw, read_across_frames = True)
+        buffered_reader = io.BufferedReader(stream_reader)
         text_stream = io.TextIOWrapper(stream_reader, encoding = "utf-8")
         while any(len(games) < TARGET for games in buckets.values()):
-            game = chess.pgn.read_game(text_stream)
+            game = chess.pgn.read_game(text_stream, Visitor = FastFilterVisitor)
             if game == None:
-                break
-            tc = game.headers.get("TimeControl", "")
-            try:
-                base_time = int(tc.split("+")[0])
-                if base_time < 300:
-                    continue
-            except ValueError:
                 continue
-            try:
-                w_elo = int(game.headers.get("WhiteElo", 0))
-                b_elo = int(game.headers.get("BlackElo", 0))
-            except ValueError:
-                continue
-
-            bucket = get_bucket(w_elo, b_elo)
-            if bucket is not None and len(buckets[bucket]) < TARGET:
-                moves = [move.uci() for move in game.mainline_moves()]
-                if len(moves) >= 10:
-                    buckets[bucket].append({
-                        "elo_bracket": bucket,
-                        "white_elo": w_elo,
-                        "black_elo": b_elo,
-                        "result": game.headers.get("Result"),
-                        "moves": moves
-                    })
-                    
+            bucket  = game["elo_bracket"]
+            if len(game["moves"]) > 0 and bucket is not None and len(buckets[bucket]) < TARGET:
+                    buckets[bucket].append(game)                                          
                     # Print live progress every 250 games saved
                     total_saved = sum(len(g) for g in buckets.values())
                     if total_saved % 250 == 0:
